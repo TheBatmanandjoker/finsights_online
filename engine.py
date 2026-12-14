@@ -158,6 +158,92 @@ def extract(pages):
     return figures, notes
 
 
+# Banks use a different statement format (Banking Regulation Act, Forms A and B), so they get their own items.
+# key: (label, statement, (blocks of the statement it may come from, pattern searched anywhere in the label))
+BANK_ITEMS = {
+    "interest_earned": ("Interest earned", "P&L", (("income",), r"interest earned$")),
+    "other_income": ("Other income", "P&L", (("income",), r"other income$")),
+    "total_income": ("Total income", "P&L", (("income",), r"\btotal$")),
+    "interest_expended": ("Interest expended", "P&L", (("expenditure",), r"interest expended$")),
+    "opex": ("Operating expenses", "P&L", (("expenditure",), r"operating expenses$")),
+    "provisions": ("Provisions and contingencies (includes tax)", "P&L", (("expenditure",), r"provisions (and|&) contingencies$")),
+    "total_expenditure": ("Total expenditure", "P&L", (("expenditure",), r"\btotal$")),
+    "net_profit": ("Net profit", "P&L", (("profit", "expenditure"), r"net profit(?!.*(before|brought)).*for the (year|period)")),
+    "capital": ("Capital", "Balance Sheet", (("liabilities",), r"\bcapital$")),
+    "reserves": ("Reserves and surplus", "Balance Sheet", (("liabilities",), r"reserves (and|&) surplus$")),
+    "minority": ("Minority interest", "Balance Sheet", (("liabilities",), r"minorit(y|ies) interest$")),
+    "deposits": ("Deposits", "Balance Sheet", (("liabilities",), r"\bdeposits$")),
+    "borrowings": ("Borrowings", "Balance Sheet", (("liabilities",), r"\bborrowings$")),
+    "other_liabilities": ("Other liabilities and provisions", "Balance Sheet", (("liabilities",), r"other liabilities (and|&) provisions$")),
+    "cash_rbi": ("Cash and balances with RBI", "Balance Sheet", (("assets",), r"cash and balances? with reserve bank")),
+    "bank_balances": ("Balances with banks, money at call", "Balance Sheet", (("assets",), r"balances? with banks")),
+    "investments": ("Investments", "Balance Sheet", (("assets",), r"\binvestments$")),
+    "advances": ("Advances (loans given)", "Balance Sheet", (("assets",), r"\badvances$")),
+    "fixed_assets": ("Fixed assets", "Balance Sheet", (("assets",), r"fixed assets$")),
+    "other_assets": ("Other assets", "Balance Sheet", (("assets",), r"other assets$")),
+    "total_assets": ("Total assets", "Balance Sheet", (("assets",), r"\btotal$")),
+    "pbt": ("Profit before tax", "Cash Flow", (("cash",), r"net profit before tax")),
+    "npa_provision": ("Provision for bad loans (NPAs)", "Cash Flow", (("cash",), r"provisions? .{0,25}(npas?\b|non[- ]performing)")),
+    "cfo": ("Cash flow from operations", "Cash Flow", (("cash",), r"net cash.{0,35}operating activities")),
+    "cfi": ("Cash flow from investing", "Cash Flow", (("cash",), r"net cash.{0,35}investing activities")),
+    "cff": ("Cash flow from financing", "Cash Flow", (("cash",), r"net cash.{0,35}financing activities")),
+}
+BANK_BLOCKS = [("liabilities", r"capital (and|&) liabilities$"), ("assets", r"\bassets$"), ("income", r"\bincome$"),
+               ("expenditure", r"\bexpenditure$"), ("profit", r"\bprofit( ?/ ?\(?loss\)?)?$")]
+
+
+def is_bank(pages):
+    text = " ".join(text for _, _, text in pages).lower()
+    return all(word in text for word in ("interest earned", "interest expended", "deposits", "advances"))
+
+
+def detect_unit(pages):
+    """Read the unit printed on the statements. None when it is not stated."""
+    text = " ".join(text for _, _, text in pages).lower()
+    found = {"thousand": len(re.findall(r"000.?s omitted|in thousands?\b|in .?000\b", text)), "crore": len(re.findall(r"in crores?\b", text)),
+             "lakh": len(re.findall(r"in lakhs?\b|in lacs?\b", text)), "million": len(re.findall(r"in millions?\b", text))}
+    best = max(found, key=found.get)
+    return best if found[best] else None
+
+
+def extract_bank(pages):
+    """Like extract(), for banks. Labels are searched anywhere in the line because Hindi text often comes first."""
+    figures, block = {}, None
+    notes = ["Bank detected. Banks are judged with a bank scorecard (margins, return on assets, costs, capital, bad-loan cost), not the normal company one. "
+             "It cannot see gross NPA % or the capital adequacy ratio, so check those in the annual report."]
+    bases = {basis for _, basis, _ in pages if basis}
+    if len(bases) == 2:
+        pages = [p for p in pages if p[1] != "standalone "]
+        notes.append("Both standalone and consolidated pages found. Only consolidated pages were used.")
+    for page_no, _, text in pages:
+        if re.search(r"cash flow", text[:600].lower()):
+            block = "cash"
+        for line in text.splitlines():
+            label, numbers = split_row(line)
+            name = label.lower().strip()
+            if len(numbers) < 2:
+                block = next((b for b, pattern in BANK_BLOCKS if not numbers and block != "cash" and re.search(pattern, name)), block)
+                if re.search(r"^(profit and loss account|balance sheet)\b", name):
+                    block = None
+                elif re.search(r"statement of cash flows?|cash flow statement for", name):
+                    block = "cash"
+                continue
+            for key, (_, _, (blocks, pattern)) in BANK_ITEMS.items():
+                if key not in figures and block in blocks and re.search(pattern, name):
+                    english = re.search(pattern, name).start()
+                    figures[key] = dict(current=to_number(numbers[-2]), previous=to_number(numbers[-1]), page=page_no,
+                                        line=(label[english:] + "  " + "  ".join(numbers)).strip(), status="Reported")
+                    break
+    if not {"cfo", "cfi", "cff"} & figures.keys():
+        notes.append("No Cash Flow Statement found. Profit before tax and bad-loan cost will be blank unless you type them in.")
+    return figures, notes
+
+
+def with_bank_equity(cur):
+    """Shareholders' money in a bank = capital + reserves."""
+    return {**cur, "equity": add(cur.get("capital"), cur.get("reserves"))}
+
+
 def div(a, b, scale=1.0):
     if a is None or b is None or b == 0:
         return None
@@ -179,6 +265,14 @@ MEANING = {  # strong, moderate, weak
     "Debt to equity": ("Low borrowing.", "Moderate borrowing.", "Heavily borrowed."),
     "Interest coverage": ("Profit covers interest many times over.", "Interest is covered with limited room.", "Profit barely covers interest."),
     "Cash conversion": ("Profit is turning into real cash.", "Only part of the profit turns into cash.", "Profit is not turning into cash."),
+    "Net interest income growth": ("Earnings from lending are growing well.", "Earnings from lending are growing slowly.", "Earnings from lending are shrinking."),
+    "Loan growth": ("Lending is growing well.", "Lending is growing slowly.", "Lending is shrinking."),
+    "Net interest margin": ("Earns a healthy spread between loans and deposits.", "Earns an average spread on its assets.", "Earns a thin spread on its assets."),
+    "Return on assets (bank)": ("Earns a good profit on its assets for a bank.", "Earns an average profit on its assets for a bank.", "Earns little profit on its assets."),
+    "Cost to income": ("Runs efficiently.", "Running costs are average.", "Running costs eat up most of its income."),
+    "Bad-loan cost": ("Sets aside little for bad loans.", "Sets aside a moderate amount for bad loans.", "Sets aside a lot for bad loans."),
+    "Equity to assets": ("Has a solid cushion of its own money.", "Has a moderate cushion of its own money.", "Has a thin cushion against losses."),
+    "Loans to deposits": ("Deposits comfortably fund its loans.", "Deposits fund its loans with limited room.", "Lends out nearly all its deposits or more."),
     "Free cash flow margin": ("Plenty of cash left after investing.", "Little cash left after investing.", "Spending is higher than cash earned."),
 }
 
@@ -212,6 +306,36 @@ def ratios(cur, prev):
         ("Cash conversion", "Cash flow", div(g("cfo"), g("net_profit")) if (g("net_profit") or 0) > 0 else None, "x", "Operating cash flow / Net profit", 1.0, 0.7, True, 10),
         ("Free cash flow margin", "Cash flow", div(None if add(g("cfo"), capex) is None else g("cfo") - capex, g("revenue"), 100), "%", "(Operating cash flow - Capex) / Revenue", 8, 0, True, 5),
     ]
+    return score_table(table)
+
+
+def bank_ratios(cur, prev):
+    """Scorecard for banks. Same shape as ratios(). Thresholds are assumptions based on common rules of thumb."""
+    g, old = with_bank_equity(cur), with_bank_equity(prev)
+
+    def nii(x):
+        return None if add(x.get("interest_earned"), x.get("interest_expended")) is None else x["interest_earned"] - x["interest_expended"]
+
+    def growth(now, before):
+        return None if now is None or before is None or before <= 0 else (now / before - 1) * 100
+
+    equity = g["equity"] if (g["equity"] or 0) > 0 else None
+    table = [
+        ("Net interest income growth", "Growth", growth(nii(g), nii(old)), "%", "(Interest earned - interest expended) vs last year", 10, 0, True, 10),
+        ("Profit growth", "Growth", growth(g.get("net_profit"), old.get("net_profit")), "%", "(Net profit - last year) / last year", 10, 0, True, 10),
+        ("Loan growth", "Growth", growth(g.get("advances"), old.get("advances")), "%", "(Advances - last year) / last year", 10, 0, True, 5),
+        ("Net interest margin", "Profitability", div(nii(g), g.get("total_assets"), 100), "%", "(Interest earned - interest expended) / Total assets", 3, 2, True, 15),
+        ("Return on assets (bank)", "Profitability", div(g.get("net_profit"), g.get("total_assets"), 100), "%", "Net profit / Total assets", 1, 0.5, True, 15),
+        ("Return on equity", "Profitability", div(g.get("net_profit"), equity, 100), "%", "Net profit / (Capital + reserves)", 15, 8, True, 15),
+        ("Cost to income", "Efficiency", div(g.get("opex"), add(nii(g), g.get("other_income")), 100), "%", "Operating expenses / (Net interest income + other income)", 45, 60, False, 10),
+        ("Bad-loan cost", "Asset quality", div(g.get("npa_provision"), g.get("advances"), 100), "%", "Provision for NPAs / Advances", 0.5, 1.5, False, 10),
+        ("Equity to assets", "Safety", div(equity, g.get("total_assets"), 100), "%", "(Capital + reserves) / Total assets", 8, 5, True, 10),
+        ("Loans to deposits", "Safety", div(g.get("advances"), g.get("deposits"), 100), "%", "Advances / Deposits", 80, 90, False, 5),
+    ]
+    return score_table(table)
+
+
+def score_table(table):
     out = []
     for name, group, value, unit, formula, good, weak, higher, weight in table:
         points = rating = None
@@ -252,6 +376,24 @@ def integrity(cur, tolerance=0.005):
     return checks
 
 
+def bank_integrity(cur, tolerance=0.005):
+    """Do the printed parts add up to the printed totals? A misread figure shows up here."""
+    checks = []
+    for name, parts, total in (
+            ("Interest earned + other income = total income", ("interest_earned", "other_income"), "total_income"),
+            ("Interest + operating expenses + provisions = total expenditure", ("interest_expended", "opex", "provisions"), "total_expenditure"),
+            ("Capital + reserves + deposits + borrowings + other liabilities = balance sheet total",
+             ("capital", "reserves", "deposits", "borrowings", "other_liabilities"), "total_assets"),
+            ("Cash + bank balances + investments + advances + fixed + other assets = balance sheet total",
+             ("cash_rbi", "bank_balances", "investments", "advances", "fixed_assets", "other_assets"), "total_assets")):
+        left, right = add(*(cur.get(p) for p in parts)), cur.get(total)
+        if left is not None and right is not None:
+            if "capital" in parts:
+                left += cur.get("minority") or 0
+            checks.append((name, abs(left - right) <= max(1.0, abs(right) * tolerance), left, right))
+    return checks
+
+
 def median(values):
     clean = sorted(float(v) for v in values if v is not None and v == v and v > 0)
     if not clean:
@@ -260,7 +402,7 @@ def median(values):
     return clean[mid] if len(clean) % 2 else (clean[mid - 1] + clean[mid]) / 2
 
 
-def valuation(cur, prev, unit_value, price=None, shares_crore=None, peer_pe=None, peer_pb=None):
+def valuation(cur, prev, unit_value, price=None, shares_crore=None, peer_pe=None, peer_pb=None, bank=False):
     """Price-based numbers. Empty dict when price or shares are missing."""
     if not price or not shares_crore:
         return {}
@@ -282,6 +424,8 @@ def valuation(cur, prev, unit_value, price=None, shares_crore=None, peer_pe=None
         out["pb_vs_peers"] = (out["pb"] / peer_pb - 1) * 100
         if "fair_price" not in out:
             out["fair_price"], out["fair_basis"] = peer_pb * out["bvps"], "P/B"
+    if bank and "pb_vs_peers" in out:  # banks are normally valued on book value
+        out["fair_price"], out["fair_basis"] = peer_pb * out["bvps"], "P/B"
     if "fair_price" in out:
         out["upside"] = (out["fair_price"] / price - 1) * 100
     return out
@@ -363,36 +507,42 @@ PEER_METRICS = {"Revenue growth": "Revenue growth %", "Profit growth": "Profit g
                 "Return on equity": "ROE %", "Current ratio": "Current ratio", "Debt to equity": "Debt/Equity"}
 
 
-def rate(name, value):
+BANK_RULES = {"Profit growth": (10, 0, True, 10), "Return on assets (bank)": (1, 0.5, True, 15), "Return on equity": (15, 8, True, 15)}
+BANK_PEER_METRICS = {"Profit growth": "Profit growth %", "Return on assets (bank)": "ROA %", "Return on equity": "ROE %"}
+
+
+def rate(name, value, rules=RULES):
     if value is None or value != value:
         return None
-    good, weak, higher, _ = RULES[name]
+    good, weak, higher, _ = rules[name]
     sign = 1 if higher else -1
     return 1.0 if sign * value >= sign * good else 0.5 if sign * value >= sign * weak else 0.0
 
 
-def _entry(name, price, pe, pb, metrics, is_main=False):
-    scored = [(n, rate(n, metrics.get(n))) for n in RULES]
+def _entry(name, price, pe, pb, metrics, is_main=False, rules=RULES):
+    scored = [(n, rate(n, metrics.get(n), rules)) for n in rules]
     scored = [(n, p) for n, p in scored if p is not None]
-    weight = sum(RULES[n][3] for n, _ in scored)
-    coverage = weight / sum(r[3] for r in RULES.values()) * 100
-    health = sum(RULES[n][3] * p for n, p in scored) / weight * 100 if weight and coverage >= 50 else None
+    weight = sum(rules[n][3] for n, _ in scored)
+    coverage = weight / sum(r[3] for r in rules.values()) * 100
+    health = sum(rules[n][3] * p for n, p in scored) / weight * 100 if weight and coverage >= 50 else None
     clean = lambda x: None if x is None or x != x or x <= 0 else float(x)
-    return dict(name=name, price=price, pe=clean(pe), pb=pb, metrics=metrics, health=health, coverage=coverage, is_main=is_main)
+    return dict(name=name, price=price, pe=clean(pe), pb=clean(pb), metrics=metrics, health=health, coverage=coverage, is_main=is_main)
 
 
-def compare(main_name, main_price, main_pe, main_pb, main_metrics, peer_records):
-    """Rank the main company and its competitors on health (6 metrics) and price (P/E vs the group)."""
-    entries = [_entry(f"{main_name} (yours)", main_price, main_pe, main_pb, main_metrics, True)]
+def compare(main_name, main_price, main_pe, main_pb, main_metrics, peer_records, bank=False):
+    """Rank the main company and its competitors on health (6 metrics) and price (P/E vs the group).
+    Banks use 3 bank metrics and P/B instead."""
+    rules, columns, price_key = (BANK_RULES, BANK_PEER_METRICS, "pb") if bank else (RULES, PEER_METRICS, "pe")
+    entries = [_entry(f"{main_name} (yours)", main_price, main_pe, main_pb, main_metrics, True, rules)]
     for rec in peer_records:
         entries.append(_entry(rec.get("Name") or rec["Ticker"], rec.get("Price (₹)"), rec.get("P/E"), rec.get("P/B"),
-                              {n: rec.get(col) for n, col in PEER_METRICS.items()}))
-    pes = [e["pe"] for e in entries if e["pe"]]
+                              {n: rec.get(col) for n, col in columns.items()}, rules=rules))
+    pes = [e[price_key] for e in entries if e[price_key]]
     group_pe = median(pes) if len(pes) >= 2 else None
     for e in entries:
         e["value"], e["label"] = None, "-"
-        if e["pe"] and group_pe:
-            e["value"], e["label"] = ((100, "Cheap") if e["pe"] <= 0.9 * group_pe else (50, "Fair") if e["pe"] <= 1.1 * group_pe else (0, "Expensive"))
+        if e[price_key] and group_pe:
+            e["value"], e["label"] = ((100, "Cheap") if e[price_key] <= 0.9 * group_pe else (50, "Fair") if e[price_key] <= 1.1 * group_pe else (0, "Expensive"))
         e["pick"] = None if e["health"] is None else (e["health"] if e["value"] is None else 0.6 * e["health"] + 0.4 * e["value"])
     ranked = sorted((e for e in entries if e["pick"] is not None), key=lambda e: -e["pick"])
     main = entries[0]
@@ -412,8 +562,9 @@ def compare(main_name, main_price, main_pe, main_pb, main_metrics, peer_records)
     rows = []
     for e in entries:
         m = e["metrics"]
-        rows.append({"Company": e["name"], "Price (₹)": e["price"], "P/E": e["pe"], "ROE %": m.get("Return on equity"),
-                     "Net margin %": m.get("Net profit margin"), "Debt/Equity": m.get("Debt to equity"),
+        rows.append({"Company": e["name"], "Price (₹)": e["price"], "P/E": e["pe"],
+                     **({"P/B": e["pb"], "ROE %": m.get("Return on equity"), "ROA %": m.get("Return on assets (bank)")} if bank else
+                        {"ROE %": m.get("Return on equity"), "Net margin %": m.get("Net profit margin"), "Debt/Equity": m.get("Debt to equity")}),
                      "Health score": e["health"], "Value": e["label"], "Pick score": e["pick"],
                      "Rank": ranked.index(e) + 1 if e in ranked else None})
     return dict(rows=rows, verdict=verdict, kind=kind, group_pe=group_pe)
@@ -490,7 +641,8 @@ def decide(ratio_list, checks, val, timing=()):
 
     if any(not ok for _, ok, _, _ in checks):
         return finish("NO DECISION", "A statement check failed. Correct the figures first.")
-    if all(r["points"] is None for r in ratio_list if r["group"] == "Cash flow"):
+    cash_rows = [r for r in ratio_list if r["group"] == "Cash flow"]  # the bank scorecard has none
+    if cash_rows and all(r["points"] is None for r in cash_rows):
         return finish("NO DECISION", "Cash flow figures are missing.")
     if score is None or coverage < 70:
         return finish("NO DECISION", "Less than 70% of the scorecard has data.")
@@ -543,7 +695,8 @@ def buy_answer(decision, price, comparison=None):
                        "This is a shortlist, not a buy call. Upload their statements here to check them properly.")
 
 
-def build_report(company, year, unit, cur, prev, sources, ratio_list, checks, decision, extra_rows, peers, commentary="", comparison=None):
+def build_report(company, year, unit, cur, prev, sources, ratio_list, checks, decision, extra_rows, peers, commentary="", comparison=None, bank=False):
+    items = BANK_ITEMS if bank else ITEMS
     doc = Document()
 
     def table(header, rows):
@@ -597,10 +750,10 @@ def build_report(company, year, unit, cur, prev, sources, ratio_list, checks, de
             return "-" if x is None or x != x else (f"{x:,.1f}" if isinstance(x, float) else str(x))
         table(["Company", "P/E", "Health score", "Value", "Pick score", "Rank"],
               [[r["Company"], cell(r["P/E"]), cell(r["Health score"]), r["Value"], cell(r["Pick score"]), cell(r["Rank"])] for r in comparison["rows"]])
-        doc.add_paragraph("Pick score = 60% health score + 40% value (P/E against the group median). Competitor figures are Yahoo trailing numbers.")
+        doc.add_paragraph(f"Pick score = 60% health score + 40% value ({'P/B' if bank else 'P/E'} against the group median). Competitor figures are Yahoo trailing numbers.")
     doc.add_heading(f"6. Financial figures (₹ {unit})", 1)
     table(["Item", "Current", "Previous", "Source"],
-          [[ITEMS[k][0], money(cur.get(k)), money(prev.get(k)), sources.get(k, "-")] for k in ITEMS])
+          [[items[k][0], money(cur.get(k)), money(prev.get(k)), sources.get(k, "-")] for k in items])
     doc.add_heading("7. Statement checks", 1)
     for name, ok, _, _ in checks:
         doc.add_paragraph(f"{'Passed' if ok else 'FAILED'}: {name}", style="List Bullet")
@@ -613,7 +766,8 @@ def build_report(company, year, unit, cur, prev, sources, ratio_list, checks, de
     doc.add_paragraph("The decision comes from fixed rules: health score 70 or more and price within 10% of peer-based fair value gives Invest; "
                       "moderate health needs a 15% discount. These thresholds are assumptions, not industry standards. Competitor P/E and "
                       "market data are from Yahoo Finance or typed by the user and may be wrong. Fair price uses the competitor median and "
-                      "ignores growth and quality differences. Ratios do not suit banks, NBFCs or insurers. Business model, management and "
+                      "ignores growth and quality differences. Banks use a separate scorecard that does not include gross NPA % or capital adequacy. "
+                      "Ratios do not suit NBFCs or insurers. Business model, management and "
                       "industry risks are not assessed. This is a college project, not investment advice.")
     buffer = io.BytesIO()
     doc.save(buffer)

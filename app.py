@@ -31,7 +31,7 @@ with st.expander("How it decides, and what it cannot do"):
 **Decision rules (assumptions, not industry standards):** health score 70 or more and price within 10% of peer-based fair value means Invest. 
 Score 45 to 70 needs the price to be 15% below fair value. Below 45 means Avoid.
 
-**Limits:** text PDFs only (no scans), not for banks, NBFCs or insurers, and Yahoo Finance data can be wrong or blocked. This is a college project, not investment advice.
+**Limits:** text PDFs only (no scans). Banks get their own scorecard, which does not include gross NPA % or capital adequacy. Not for NBFCs or insurers, and Yahoo Finance data can be wrong or blocked. This is a college project, not investment advice.
 
 **Another company?** Remove the file with the × and upload a new PDF. Everything resets.
 """)
@@ -40,7 +40,11 @@ Score 45 to 70 needs the price to be 15% below fair value. Below 45 means Avoid.
 
 @st.cache_data(show_spinner="Reading the PDF…", max_entries=10)
 def read(pdf_bytes):
-    return engine.extract(engine.read_pages(pdf_bytes))
+    """Return (figures, notes, is it a bank, unit printed in the PDF)."""
+    pages = engine.read_pages(pdf_bytes)
+    bank = engine.is_bank(pages)
+    figures, notes = engine.extract_bank(pages) if bank else engine.extract(pages)
+    return figures, notes, bank, engine.detect_unit(pages)
 
 
 def secret(name, default=None):
@@ -96,7 +100,7 @@ if not upload:
 pdf_bytes = upload.getvalue()
 file_id = hashlib.md5(pdf_bytes).hexdigest()[:10]
 try:
-    figures, notes = read(pdf_bytes)
+    figures, notes, bank, pdf_unit = read(pdf_bytes)
 except Exception as error:
     st.error(f"Could not read this PDF: {error}")
     st.stop()
@@ -106,17 +110,19 @@ for note in notes:
 c1, c2, c3 = st.columns(3)
 company = c1.text_input("Company name", key=f"co{file_id}") or "Company"
 year = c2.text_input("Financial year", placeholder="FY2025-26", key=f"fy{file_id}") or "Latest year"
-units = {"crore": 1e7, "lakh": 1e5, "million": 1e6}
-unit = c3.selectbox("Figures in the PDF are in ₹", list(units), key=f"unit{file_id}")
+items = engine.BANK_ITEMS if bank else engine.ITEMS
+units = {"crore": 1e7, "lakh": 1e5, "million": 1e6, "thousand": 1e3}
+unit = c3.selectbox("Figures in the PDF are in ₹", list(units), index=list(units).index(pdf_unit or "crore"), key=f"unit{file_id}",
+                    help="Filled in from the PDF when it is printed there. Check it, because the share price comparison depends on it.")
 
 st.header("2. Check the figures")
-st.caption(f"Found {len(figures)} of {len(engine.ITEMS)}. Compare with your PDF and fix or fill anything. Blank means missing, never zero.")
+st.caption(f"Found {len(figures)} of {len(items)}. Compare with your PDF and fix or fill anything. Blank means missing, never zero.")
 base = pd.DataFrame([{
     "key": key, "Statement": statement, "Item": label,
     "Current": figures.get(key, {}).get("current"), "Previous": figures.get(key, {}).get("previous"),
     "Status": figures.get(key, {}).get("status", "Not found"),
     "Page": str(figures.get(key, {}).get("page", "")), "Source line": figures.get(key, {}).get("line", ""),
-} for key, (label, statement, _) in engine.ITEMS.items()]).set_index("key")
+} for key, (label, statement, _) in items.items()]).set_index("key")
 base[["Current", "Previous"]] = base[["Current", "Previous"]].astype(float)
 edited = st.data_editor(base, hide_index=True, key=f"table{file_id}", height=840,
                         disabled=["Statement", "Item", "Status", "Page", "Source line"])
@@ -151,6 +157,8 @@ st.header("3. Market data")
 st.caption("Optional, but without it the app can only say the company is financially healthy, not whether the price is right.")
 PEER_COLUMNS = ["Ticker", "Name", "Price (₹)", "P/E", "P/B", "ROE %", "Net margin %", "Debt/Equity",
                 "Revenue growth %", "Profit growth %", "Current ratio"]
+if bank:
+    PEER_COLUMNS = ["Ticker", "Name", "Price (₹)", "P/E", "P/B", "ROE %", "ROA %", "Profit growth %"]
 NUM_COLUMNS = PEER_COLUMNS[2:]
 
 
@@ -229,6 +237,7 @@ def suggest_peers():
                        "Then write one line per business, exactly like this: Business name: TICKER1.NS, TICKER2.NS\n"
                        "If there is one business, give its 8 closest competitors. If there are several, give the 4 closest for each. Closest first. "
                        "A competitor must mainly do that business and be of meaningful size. Choose by business only, never by valuation. "
+                       + ("This is a bank: treat banking as its one business, and list only banks of the same ownership type (public sector or private) and similar size. " if bank else "") +
                        "Use current Yahoo Finance tickers. Do not list the company itself or its subsidiaries. No other text.")
     except Exception:
         st.session_state["peer_msg"] = ("error", "The AI could not suggest competitors right now. Type them yourself.")
@@ -296,9 +305,12 @@ peer_pe, peer_pb = engine.median(peers["P/E"]), engine.median(peers["P/B"])
 if peer_pe:
     st.caption(f"Competitor median P/E {peer_pe:.1f}" + (f", P/B {peer_pb:.1f}" if peer_pb else "") + ". The median ignores one extreme company.")
 
-ratio_list = engine.ratios(current, previous)
-checks = engine.integrity(current)
-val = engine.valuation(current, previous, units[unit], price, shares, peer_pe, peer_pb)
+if bank:
+    ratio_list, checks = engine.bank_ratios(current, previous), engine.bank_integrity(current)
+    val = engine.valuation(engine.with_bank_equity(current), previous, units[unit], price, shares, peer_pe, peer_pb, bank=True)
+else:
+    ratio_list, checks = engine.ratios(current, previous), engine.integrity(current)
+    val = engine.valuation(current, previous, units[unit], price, shares, peer_pe, peer_pb)
 timing = engine.timing_rows(price, st.session_state.get("mkt"), vix)
 decision = engine.decide(ratio_list, checks, val, timing)
 extra_rows = engine.valuation_rows(val) + timing
@@ -319,7 +331,7 @@ comparison = None
 if peer_list:
     ratio_values = {r["name"]: r["value"] for r in ratio_list}
     main_pe = None if decision["call"] == "CHECK INPUTS" else val.get("pe")  # a mixed-up price would make the company look falsely cheap or dear
-    comparison = engine.compare(company, price, main_pe, val.get("pb"), ratio_values, peer_list)
+    comparison = engine.compare(company, price, main_pe, None if decision["call"] == "CHECK INPUTS" else val.get("pb"), ratio_values, peer_list, bank)
 answer_kind, decision["buy"], decision["better"] = engine.buy_answer(decision, price, comparison)
 
 st.header("4. Decision")
@@ -330,10 +342,12 @@ b.metric("Health score", "N/A" if decision["score"] is None else f"{decision['sc
 c.metric("Fair price (peers)", "N/A" if not decision["fair"] else f"₹{decision['fair']:,.0f}")
 d.metric("Buy at or below", "N/A" if not decision["target"] else f"₹{decision['target']:,.0f}")
 with st.expander("What do 'Fair price (peers)' and 'Buy at or below' mean?", expanded=True):
-    sums = (f"\n\nHere: ₹{val['eps']:,.1f} × {peer_pe:,.1f} = **₹{val['fair_price']:,.0f}**." if val.get("fair_basis") == "P/E" else "")
+    basis = ("It is the bank's net worth per share (book value) × the competitors' middle P/B. P/B is how many rupees people pay for each ₹1 of net worth, "
+             "and it is the usual way to price banks." if val.get("fair_basis") == "P/B" or bank else
+             "It is the company's profit per share (EPS) × the competitors' middle P/E. P/E is how many rupees people pay for each ₹1 of yearly profit.")
+    sums = (f"\n\nHere: ₹{val['bvps']:,.1f} × {peer_pb:,.2f} = **₹{val['fair_price']:,.0f}**." if val.get("fair_basis") == "P/B" else f"\n\nHere: ₹{val['eps']:,.1f} × {peer_pe:,.1f} = **₹{val['fair_price']:,.0f}**." if val.get("fair_basis") == "P/E" else "")
     st.markdown("**Fair price (peers)** is what one share would cost if investors valued this company like its competitors. "
-                "It is the company's profit per share (EPS) × the competitors' middle P/E. P/E is how many rupees people pay for each ₹1 of yearly profit."
-                + sums + "\n\n**Buy at or below** is the most you should pay by this app's rules. A strong company (health 70 or more) can cost up to 10% above "
+                + basis + sums + "\n\n**Buy at or below** is the most you should pay by this app's rules. A strong company (health 70 or more) can cost up to 10% above "
                 "the fair price. A moderate one (45 to 70) must be at least 15% below it, as a safety margin.\n\n"
                 "It is a rough guide, not a forecast. It ignores faster growth or better quality than competitors. College project, not investment advice.")
 warnings = [w for w in (engine.eps_warning(val, st.session_state.get("mkt")),) if w]
@@ -372,8 +386,9 @@ else:
         st.caption("Your company's P/E is left blank on purpose: the price and fair price did not match, so a P/E from mixed-up inputs "
                    "would make it look falsely cheap or dear. It is ranked on health only until you fix the inputs.")
     st.dataframe(pd.DataFrame(comparison["rows"]), hide_index=True, use_container_width=True,
-                 column_config={c: st.column_config.NumberColumn(format="%.1f") for c in ("P/E", "ROE %", "Net margin %", "Debt/Equity", "Health score", "Pick score")})
-    st.caption("Health score uses the same thresholds as the main scorecard on 6 metrics. Value compares P/E with the group median "
+                 column_config={c: st.column_config.NumberColumn(format="%.1f") for c in ("P/E", "ROE %", "Net margin %", "Debt/Equity", "Health score", "Pick score")}
+                 | {c: st.column_config.NumberColumn(format="%.2f") for c in ("P/B", "ROA %")})
+    st.caption(f"Health score uses the same thresholds as the main scorecard on {3 if bank else 6} metrics. Value compares {'P/B' if bank else 'P/E'} with the group median "
                "(cheap at 90% or less, expensive above 110%). Pick score = 60% health + 40% value. Your company's figures come from its annual "
                "statements and the competitors' from Yahoo's trailing numbers, so small gaps are noise. Fill any blank cells by hand.")
 
@@ -426,5 +441,5 @@ else:
 
 st.header("7. Research note")
 report = engine.build_report(company, year, unit, current, previous, sources, ratio_list, checks, decision, extra_rows, peer_list,
-                             st.session_state["commentary"], comparison)
+                             st.session_state["commentary"], comparison, bank)
 st.download_button("Download research note (Word)", report, file_name="FinSight_research_note.docx")

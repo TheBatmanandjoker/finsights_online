@@ -72,7 +72,7 @@ def peer(ticker, tries=3):
 
 
 def _peer(ticker):
-    row = {"Ticker": ticker, "Name": "", "Price (₹)": None, "P/E": None, "P/B": None, "ROE %": None, "Net margin %": None,
+    row = {"Ticker": ticker, "Name": "", "Price (₹)": None, "P/E": None, "P/B": None, "ROE %": None, "ROA %": None, "Net margin %": None,
            "Debt/Equity": None, "Revenue growth %": None, "Profit growth %": None, "Current ratio": None}
     try:
         import yfinance
@@ -86,6 +86,7 @@ def _peer(ticker):
         def pct(key):
             return None if info.get(key) is None else float(info[key]) * 100
         row["ROE %"], row["Net margin %"] = pct("returnOnEquity"), pct("profitMargins")
+        row["ROA %"] = pct("returnOnAssets")
         row["Revenue growth %"], row["Profit growth %"] = pct("revenueGrowth"), pct("earningsGrowth")
         if info.get("debtToEquity") is not None:
             row["Debt/Equity"] = float(info["debtToEquity"]) / 100  # Yahoo gives it as a percentage
