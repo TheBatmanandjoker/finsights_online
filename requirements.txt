@@ -1,0 +1,6 @@
+streamlit==1.68.0
+pandas
+pdfplumber
+python-docx
+requests
+yfinance==1.8.0
