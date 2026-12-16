@@ -1,5 +1,6 @@
 import hashlib
 import re
+from pathlib import Path
 
 import pandas as pd
 import requests
@@ -93,11 +94,26 @@ def ai_error(error):
 
 st.header("1. Upload")
 upload = st.file_uploader("PDF with Profit & Loss, Balance Sheet and Cash Flow (text PDF, not a scan)", type="pdf")
-if not upload:
-    st.info("No file yet. Try it with sample_statements.pdf (a made-up company).")
-    st.stop()
+# example files kept with the app: (file, company name, financial year, ticker)
+EXAMPLES = {"Bank of India (FY2025-26)": ("demo_bank_of_india.pdf", "Bank of India", "FY2025-26", "BANKINDIA.NS"),
+            "Sample company (made up)": ("sample_statements.pdf", "Sample Company", "Latest year", "")}
+if upload:
+    st.session_state.pop("example", None)  # your own file always wins
+else:
+    st.write("No file yet? Try an example:")
+    for column, label in zip(st.columns(len(EXAMPLES) + 2), EXAMPLES):
+        if column.button(label, use_container_width=True):
+            st.session_state["example"] = label
+    if "example" not in st.session_state:
+        st.stop()
+    file_name, example_name, example_year, example_ticker = EXAMPLES[st.session_state["example"]]
+    st.success(f"Using the example: **{st.session_state['example']}**."
+               + (f" Its ticker is **{example_ticker}**, type it in step 3." if example_ticker else "")
+               + " Upload your own PDF above to replace it.")
+    with open(Path(__file__).parent / file_name, "rb") as example_file:
+        example_bytes = example_file.read()
 
-pdf_bytes = upload.getvalue()
+pdf_bytes = upload.getvalue() if upload else example_bytes
 file_id = hashlib.md5(pdf_bytes).hexdigest()[:10]
 try:
     figures, notes, bank, pdf_unit = read(pdf_bytes)
@@ -107,6 +123,9 @@ except Exception as error:
 for note in notes:
     st.warning(note)
 
+if not upload:  # fill in the example's name and year once; the user can still change them
+    st.session_state.setdefault(f"co{file_id}", example_name)
+    st.session_state.setdefault(f"fy{file_id}", example_year)
 c1, c2, c3 = st.columns(3)
 company = c1.text_input("Company name", key=f"co{file_id}") or "Company"
 year = c2.text_input("Financial year", placeholder="FY2025-26", key=f"fy{file_id}") or "Latest year"
